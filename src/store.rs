@@ -1,3 +1,4 @@
+use aho_corasick::{AhoCorasick, MatchKind};
 use argon2::Argon2;
 use base64::{
     engine::general_purpose::{
@@ -12,13 +13,13 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
-use zeroize::Zeroizing;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Serialize, Deserialize)]
 struct VaultBlob {
@@ -26,6 +27,8 @@ struct VaultBlob {
     salt: String,
     nonce: String,
     ct: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -40,9 +43,22 @@ struct VaultStamp {
     len: u64,
 }
 
+struct CachedRedactor {
+    matcher: AhoCorasick,
+    replacements: Vec<Vec<u8>>,
+    max_pattern_len: usize,
+}
+
 struct CachedVault {
     stamp: VaultStamp,
     secrets: BTreeMap<String, Zeroizing<String>>,
+    updated_at: Option<u64>,
+    redactor: Option<Arc<CachedRedactor>>,
+}
+
+struct CachedRoutes {
+    stamp: VaultStamp,
+    routes: Arc<HashMap<String, RouteConfig>>,
 }
 
 #[derive(Clone)]
@@ -53,15 +69,22 @@ pub struct SecretStore {
     routes_file: PathBuf,
     passphrase: Option<Zeroizing<String>>,
     cache: Arc<Mutex<Option<CachedVault>>>,
+    routes_cache: Arc<Mutex<Option<CachedRoutes>>>,
 }
 
 impl SecretStore {
     pub fn new(vault_dir: Option<PathBuf>, passphrase: Option<String>) -> Self {
-        let dir = vault_dir.unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".agent-vault")
-        });
+        let dir = vault_dir
+            .or_else(|| {
+                std::env::var_os("AGENT_VAULT_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".agent-vault")
+            });
         Self {
             vault_file: dir.join("vault.enc"),
             key_file: dir.join("master.key"),
@@ -69,11 +92,33 @@ impl SecretStore {
             vault_dir: dir,
             passphrase: passphrase.map(Zeroizing::new),
             cache: Arc::new(Mutex::new(None)),
+            routes_cache: Arc::new(Mutex::new(None)),
         }
     }
 
     fn ensure_dir(&self) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(&self.vault_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to use symlink as vault directory: {}",
+                    self.vault_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Vault path exists and is not a directory: {}",
+                    self.vault_dir.display()
+                ));
+            }
+        }
         fs::create_dir_all(&self.vault_dir).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(&self.vault_dir).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing to use symlink as vault directory: {}",
+                self.vault_dir.display()
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -124,12 +169,17 @@ impl SecretStore {
         })
     }
 
-    fn load_all(&self) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
+    fn ensure_cache<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<&CachedVault>) -> R,
+    {
         if !self.vault_file.is_file() {
-            if let Ok(mut guard) = self.cache.lock() {
-                *guard = None;
-            }
-            return Ok(BTreeMap::new());
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| "Vault cache lock poisoned".to_string())?;
+            *guard = None;
+            return Ok(f(None));
         }
 
         let stamp = self.vault_stamp()?;
@@ -140,7 +190,7 @@ impl SecretStore {
                 .map_err(|_| "Vault cache lock poisoned".to_string())?;
             if let Some(ref cached) = *guard {
                 if cached.stamp == stamp {
-                    return Ok(cached.secrets.clone());
+                    return Ok(f(Some(cached)));
                 }
             }
         }
@@ -171,14 +221,31 @@ impl SecretStore {
             .into_iter()
             .map(|(k, v)| (k, Zeroizing::new(v)))
             .collect();
+        let redactor = build_redactor(&secrets)?;
 
-        if let Ok(mut guard) = self.cache.lock() {
-            *guard = Some(CachedVault {
-                stamp,
-                secrets: secrets.clone(),
-            });
-        }
-        Ok(secrets)
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| "Vault cache lock poisoned".to_string())?;
+        *guard = Some(CachedVault {
+            stamp,
+            secrets,
+            updated_at: blob.updated_at,
+            redactor,
+        });
+        Ok(f(guard.as_ref()))
+    }
+
+    fn load_all(&self) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
+        self.ensure_cache(|cached| {
+            cached
+                .map(|c| c.secrets.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn vault_updated_at(&self) -> Result<Option<u64>, String> {
+        self.ensure_cache(|cached| cached.and_then(|c| c.updated_at))
     }
 
     fn save_all(&self, data: &BTreeMap<String, Zeroizing<String>>) -> Result<(), String> {
@@ -198,19 +265,27 @@ impl SecretStore {
             .encrypt(nonce, pt.as_ref())
             .map_err(|e| format!("Encryption error: {}", e))?;
 
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let blob = VaultBlob {
             v: 1,
             salt: B64.encode(salt),
             nonce: B64.encode(nonce_bytes),
             ct: B64.encode(ct),
+            updated_at: Some(updated_at),
         };
         let serialized = serde_json::to_string_pretty(&blob).map_err(|e| e.to_string())? + "\n";
         atomic_write_private(&self.vault_file, serialized.as_bytes())?;
 
+        let redactor = build_redactor(data)?;
         if let Ok(mut guard) = self.cache.lock() {
             *guard = self.vault_stamp().ok().map(|stamp| CachedVault {
                 stamp,
                 secrets: data.clone(),
+                updated_at: Some(updated_at),
+                redactor,
             });
         }
         Ok(())
@@ -223,9 +298,19 @@ impl SecretStore {
         self.save_all(&data)
     }
 
-    pub fn get_secret(&self, name: &str) -> Result<Option<Zeroizing<String>>, String> {
+    pub fn set_secrets<S: AsRef<str>>(&self, entries: &[(String, S)]) -> Result<(), String> {
+        for (name, _) in entries {
+            validate_secret_name(name)?;
+        }
         let mut data = self.load_all()?;
-        Ok(data.remove(name))
+        for (name, value) in entries {
+            data.insert(name.clone(), Zeroizing::new(value.as_ref().to_string()));
+        }
+        self.save_all(&data)
+    }
+
+    pub fn get_secret(&self, name: &str) -> Result<Option<Zeroizing<String>>, String> {
+        self.ensure_cache(|cached| cached.and_then(|c| c.secrets.get(name).cloned()))
     }
 
     pub fn delete_secret(&self, name: &str) -> Result<bool, String> {
@@ -238,51 +323,39 @@ impl SecretStore {
     }
 
     pub fn list_secrets(&self) -> Result<Vec<(String, String)>, String> {
-        let data = self.load_all()?;
-        let mut out = Vec::with_capacity(data.len());
-        for (k, v) in data {
-            let preview = if v.chars().count() > 6 {
-                format!("{}****", v.chars().take(4).collect::<String>())
-            } else {
-                "****".to_string()
+        self.ensure_cache(|cached| {
+            let Some(c) = cached else {
+                return Vec::new();
             };
-            out.push((k, preview));
-        }
-        Ok(out)
+            let mut out = Vec::with_capacity(c.secrets.len());
+            for (k, v) in &c.secrets {
+                let preview = if v.chars().count() > 6 {
+                    format!("{}****", v.chars().take(4).collect::<String>())
+                } else {
+                    "****".to_string()
+                };
+                out.push((k.clone(), preview));
+            }
+            out
+        })
     }
 
-    /// Redact raw, Base64-encoded (standard, no-pad, URL-safe), and URL-encoded forms of every stored secret.
+    /// Redact raw, Base64-encoded (standard, no-pad, URL-safe), and URL-encoded forms of every stored secret in a single O(N) pass.
     pub fn redact_bytes(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let secrets = self.load_all()?;
-        let mut pairs: Vec<(String, Zeroizing<String>)> = secrets.into_iter().collect();
-        pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+        let redactor = self.ensure_cache(|cached| cached.and_then(|c| c.redactor.clone()))?;
+        Ok(match redactor {
+            Some(r) => r.matcher.replace_all_bytes(data, &r.replacements),
+            None => data.to_vec(),
+        })
+    }
 
-        let mut out = data.to_vec();
-        for (name, val) in pairs {
-            if val.len() < 4 {
-                continue;
-            }
-            let tag = format!("[REDACTED:{}]", name);
-            replace_bytes(&mut out, val.as_bytes(), tag.as_bytes());
-
-            for engine in [&B64, &B64_URL, &B64_NO_PAD, &B64_URL_NO_PAD] {
-                let encoded = Zeroizing::new(engine.encode(val.as_bytes()));
-                if encoded.len() >= 6 {
-                    replace_bytes(&mut out, encoded.as_bytes(), tag.as_bytes());
-                }
-            }
-
-            for upper in [true, false] {
-                let urlenc = Zeroizing::new(percent_encode(val.as_str(), upper));
-                if urlenc.as_str() != val.as_str() {
-                    replace_bytes(&mut out, urlenc.as_bytes(), tag.as_bytes());
-                }
-            }
-        }
-        Ok(out)
+    /// Create a bounded-memory streaming redactor that handles secrets spanning chunk boundaries.
+    pub fn streaming_redactor(&self) -> Result<StreamingRedactor, String> {
+        let redactor = self.ensure_cache(|cached| cached.and_then(|c| c.redactor.clone()))?;
+        Ok(StreamingRedactor::new(redactor))
     }
 
     /// Redact raw, Base64-encoded, and URL-encoded forms of every stored secret in UTF-8 text.
@@ -291,12 +364,71 @@ impl SecretStore {
         String::from_utf8(bytes).map_err(|e| e.to_string())
     }
 
-    pub fn load_routes(&self) -> Result<HashMap<String, RouteConfig>, String> {
+    fn ensure_routes_cache(&self) -> Result<Arc<HashMap<String, RouteConfig>>, String> {
         if !self.routes_file.is_file() {
-            return Ok(HashMap::new());
+            let mut guard = self
+                .routes_cache
+                .lock()
+                .map_err(|_| "Routes cache lock poisoned".to_string())?;
+            *guard = None;
+            return Ok(Arc::new(HashMap::new()));
+        }
+        let meta = fs::metadata(&self.routes_file).map_err(|e| e.to_string())?;
+        let stamp = VaultStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        };
+        {
+            let guard = self
+                .routes_cache
+                .lock()
+                .map_err(|_| "Routes cache lock poisoned".to_string())?;
+            if let Some(ref cached) = *guard {
+                if cached.stamp == stamp {
+                    return Ok(Arc::clone(&cached.routes));
+                }
+            }
         }
         let raw = fs::read_to_string(&self.routes_file).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| e.to_string())
+        let map: HashMap<String, RouteConfig> =
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let routes = Arc::new(map);
+        let mut guard = self
+            .routes_cache
+            .lock()
+            .map_err(|_| "Routes cache lock poisoned".to_string())?;
+        *guard = Some(CachedRoutes {
+            stamp,
+            routes: Arc::clone(&routes),
+        });
+        Ok(routes)
+    }
+
+    fn write_routes(&self, routes: &HashMap<String, RouteConfig>) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(routes).map_err(|e| e.to_string())? + "\n";
+        atomic_write_private(&self.routes_file, text.as_bytes())?;
+        if let Ok(meta) = fs::metadata(&self.routes_file) {
+            let stamp = VaultStamp {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            };
+            if let Ok(mut guard) = self.routes_cache.lock() {
+                *guard = Some(CachedRoutes {
+                    stamp,
+                    routes: Arc::new(routes.clone()),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_routes(&self) -> Result<HashMap<String, RouteConfig>, String> {
+        Ok((*self.ensure_routes_cache()?).clone())
+    }
+
+    pub fn get_route(&self, name: &str) -> Result<Option<RouteConfig>, String> {
+        let routes = self.ensure_routes_cache()?;
+        Ok(routes.get(name).cloned())
     }
 
     pub fn save_route(
@@ -317,9 +449,284 @@ impl SecretStore {
                 headers,
             },
         );
-        let text = serde_json::to_string_pretty(&routes).map_err(|e| e.to_string())? + "\n";
-        atomic_write_private(&self.routes_file, text.as_bytes())
+        self.write_routes(&routes)
     }
+
+    pub fn delete_route(&self, name: &str) -> Result<bool, String> {
+        let mut routes = self.load_routes()?;
+        let existed = routes.remove(name).is_some();
+        if existed {
+            self.write_routes(&routes)?;
+        }
+        Ok(existed)
+    }
+}
+
+fn build_redactor(
+    secrets: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<Option<Arc<CachedRedactor>>, String> {
+    let mut pairs: Vec<(&String, &Zeroizing<String>)> = secrets.iter().collect();
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct ZeroizingBytes(Zeroizing<Vec<u8>>);
+    impl std::hash::Hash for ZeroizingBytes {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.as_slice().hash(state);
+        }
+    }
+
+    let mut seen: HashSet<ZeroizingBytes> = HashSet::new();
+    let mut patterns: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut replacements: Vec<Vec<u8>> = Vec::new();
+
+    let mut push_variant = |pat: &[u8], tag: &[u8]| {
+        if !pat.is_empty() {
+            let z_pat = Zeroizing::new(pat.to_vec());
+            if seen.insert(ZeroizingBytes(z_pat.clone())) {
+                patterns.push(z_pat);
+                replacements.push(tag.to_vec());
+            }
+        }
+    };
+
+    for (name, val) in pairs {
+        if val.len() < 4 {
+            continue;
+        }
+        let tag = format!("[REDACTED:{}]", name);
+        let tag_bytes = tag.as_bytes();
+        push_variant(val.as_bytes(), tag_bytes);
+
+        for engine in [&B64, &B64_URL, &B64_NO_PAD, &B64_URL_NO_PAD] {
+            let encoded = Zeroizing::new(engine.encode(val.as_bytes()));
+            if encoded.len() >= 6 {
+                push_variant(encoded.as_bytes(), tag_bytes);
+            }
+        }
+
+        for upper in [true, false] {
+            let urlenc = Zeroizing::new(percent_encode(val.as_str(), upper));
+            if urlenc.as_str() != val.as_str() {
+                push_variant(urlenc.as_bytes(), tag_bytes);
+            }
+        }
+    }
+
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+
+    let max_pattern_len = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+    let matcher = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(patterns.iter().map(|p| p.as_slice()))
+        .map_err(|e| format!("Failed to build redactor automaton: {}", e))?;
+
+    Ok(Some(Arc::new(CachedRedactor {
+        matcher,
+        replacements,
+        max_pattern_len,
+    })))
+}
+
+pub struct StreamingRedactor {
+    redactor: Option<Arc<CachedRedactor>>,
+    buf: Zeroizing<Vec<u8>>,
+}
+
+impl StreamingRedactor {
+    fn new(redactor: Option<Arc<CachedRedactor>>) -> Self {
+        Self {
+            redactor,
+            buf: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        if chunk.is_empty() {
+            return;
+        }
+        let Some(ref r) = self.redactor else {
+            out.extend_from_slice(chunk);
+            return;
+        };
+        self.buf.extend_from_slice(chunk);
+        let overlap = r.max_pattern_len.saturating_sub(1);
+        if self.buf.len() <= overlap {
+            return;
+        }
+        let safe_end = self.buf.len() - overlap;
+        let mut last = 0;
+        for m in r.matcher.find_iter(&self.buf[..]) {
+            if m.start() >= safe_end {
+                break;
+            }
+            out.extend_from_slice(&self.buf[last..m.start()]);
+            out.extend_from_slice(&r.replacements[m.pattern()]);
+            last = m.end();
+        }
+        let emit_until = safe_end.max(last);
+        if emit_until > last {
+            out.extend_from_slice(&self.buf[last..emit_until]);
+            last = emit_until;
+        }
+        if last > 0 {
+            let rem = self.buf.len() - last;
+            self.buf.copy_within(last.., 0);
+            self.buf[rem..].zeroize();
+            self.buf.truncate(rem);
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        out.clear();
+        if self.buf.is_empty() {
+            return;
+        }
+        match self.redactor {
+            Some(ref r) => {
+                *out = r.matcher.replace_all_bytes(&self.buf, &r.replacements);
+            }
+            None => {
+                out.extend_from_slice(&self.buf);
+            }
+        }
+        self.buf.zeroize();
+        self.buf.clear();
+    }
+}
+
+/// Render `{{SECRET:NAME}}` placeholders in a template string non-recursively.
+pub fn render_secret_template(
+    tpl: &str,
+    context: &str,
+    store: &SecretStore,
+    allowed_secrets: Option<&HashSet<String>>,
+) -> Result<Zeroizing<String>, String> {
+    render_secret_template_with(tpl, context, store, allowed_secrets, |s, out| {
+        out.push_str(s);
+    })
+}
+
+/// Render `{{SECRET:NAME}}` placeholders in a single pass with a custom value writer.
+pub fn render_secret_template_with<F>(
+    tpl: &str,
+    context: &str,
+    store: &SecretStore,
+    allowed_secrets: Option<&HashSet<String>>,
+    mut write_val: F,
+) -> Result<Zeroizing<String>, String>
+where
+    F: FnMut(&str, &mut String),
+{
+    let mut out = Zeroizing::new(String::with_capacity(tpl.len()));
+    let mut cursor = 0;
+    while let Some(rel_start) = tpl[cursor..].find("{{SECRET:") {
+        let start = cursor + rel_start;
+        out.push_str(&tpl[cursor..start]);
+        let after = &tpl[start + 9..];
+        let Some(end) = after.find("}}") else {
+            return Err(format!(
+                "Malformed secret placeholder in {}: missing closing '}}}}'",
+                context
+            ));
+        };
+        let sec_name = &after[..end];
+        if let Some(allowed) = allowed_secrets {
+            if !allowed.contains(sec_name) {
+                return Err(format!(
+                    "Secret '{}' is not allowed by --allow-secrets",
+                    sec_name
+                ));
+            }
+        }
+        let secret = store
+            .get_secret(sec_name)?
+            .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?;
+        write_val(secret.as_str(), &mut out);
+        cursor = start + 9 + end + 2;
+    }
+    out.push_str(&tpl[cursor..]);
+    Ok(out)
+}
+
+/// Parse KEY=VALUE pairs from `.env` / `.env.vault` content.
+pub fn parse_env_content(content: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let mut out = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((raw_k, raw_v)) = body.split_once('=') else {
+            return Err(format!(
+                "Invalid .env line {}: expected KEY=VALUE",
+                idx + 1
+            ));
+        };
+        let key = raw_k.trim();
+        if key.is_empty() {
+            return Err(format!("Invalid .env line {}: empty key", idx + 1));
+        }
+        let val = parse_env_value(raw_v.trim());
+        out.push((key.to_string(), val));
+    }
+    Ok(out)
+}
+
+fn parse_env_value(raw: &str) -> Zeroizing<String> {
+    if let Some(after_open) = raw.strip_prefix('"') {
+        let mut out = Zeroizing::new(String::with_capacity(after_open.len()));
+        let mut chars = after_open.char_indices();
+        let mut closed_at = None;
+        while let Some((idx, c)) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some((_, 'n')) => out.push('\n'),
+                    Some((_, 'r')) => out.push('\r'),
+                    Some((_, 't')) => out.push('\t'),
+                    Some((_, '"')) => out.push('"'),
+                    Some((_, '\\')) => out.push('\\'),
+                    Some((_, other)) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else if c == '"' {
+                closed_at = Some(idx);
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        if let Some(end_idx) = closed_at {
+            let rest = after_open[end_idx + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return out;
+            }
+        }
+    }
+    if let Some(after_open) = raw.strip_prefix('\'') {
+        if let Some(end_idx) = after_open.find('\'') {
+            let rest = after_open[end_idx + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return Zeroizing::new(after_open[..end_idx].to_string());
+            }
+        }
+    }
+    let without_comment = raw
+        .find(" #")
+        .or_else(|| raw.find("\t#"))
+        .map(|pos| &raw[..pos])
+        .unwrap_or(raw);
+    Zeroizing::new(without_comment.trim_end().to_string())
 }
 
 fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -363,29 +770,6 @@ fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         return Err(e.to_string());
     }
     Ok(())
-}
-
-fn replace_bytes(haystack: &mut Vec<u8>, needle: &[u8], replacement: &[u8]) {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return;
-    }
-    let mut i = 0;
-    let mut out = Vec::new();
-    while let Some(pos) = haystack[i..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-    {
-        if out.is_empty() {
-            out.reserve(haystack.len());
-        }
-        out.extend_from_slice(&haystack[i..i + pos]);
-        out.extend_from_slice(replacement);
-        i += pos + needle.len();
-    }
-    if !out.is_empty() {
-        out.extend_from_slice(&haystack[i..]);
-        *haystack = out;
-    }
 }
 
 pub fn validate_secret_name(name: &str) -> Result<(), String> {
@@ -445,16 +829,23 @@ pub fn validate_upstream_url(url: &str, allow_insecure_http: bool) -> Result<(),
     }
 }
 
-fn percent_encode(input: &str, uppercase: bool) -> String {
-    let mut out = String::with_capacity(input.len());
+pub(crate) fn push_percent_encoded(input: &str, uppercase: bool, out: &mut String) {
+    const HEX_UP: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { HEX_UP } else { HEX_LO };
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
-        } else if uppercase {
-            out.push_str(&format!("%{:02X}", b));
         } else {
-            out.push_str(&format!("%{:02x}", b));
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
         }
     }
+}
+
+fn percent_encode(input: &str, uppercase: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_percent_encoded(input, uppercase, &mut out);
     out
 }

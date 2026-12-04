@@ -4,11 +4,14 @@ mod store;
 
 use clap::{Parser, Subcommand};
 use proxy::{serve_proxy, start_proxy_server};
-use runner::run_redacted;
-use std::collections::BTreeMap;
-use std::io;
+use runner::run_redacted_with_options;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use store::SecretStore;
+use store::{parse_env_content, SecretStore};
+use zeroize::Zeroizing;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -17,6 +20,9 @@ use store::SecretStore;
     about = "Zero-knowledge secret proxy and output redactor for AI agents and MCP servers."
 )]
 struct Cli {
+    /// Override vault directory (defaults to AGENT_VAULT_DIR or ~/.agent-vault)
+    #[arg(long, global = true)]
+    vault_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -26,13 +32,23 @@ enum Commands {
     /// Store a secret in the encrypted XChaCha20-Poly1305 vault
     Set {
         name: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin")]
         value: Option<String>,
+        #[arg(long)]
+        stdin: bool,
     },
     /// List stored secret names (masked)
     List,
     /// Delete a secret from the vault
     Delete { name: String },
+    /// Import secrets from a .env file into the encrypted vault
+    ImportEnv {
+        file: PathBuf,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        template: Option<PathBuf>,
+    },
     /// Add an HTTP egress proxy route with secret header injection
     RouteAdd {
         name: String,
@@ -43,6 +59,10 @@ enum Commands {
         #[arg(long)]
         allow_insecure_http: bool,
     },
+    /// List configured HTTP egress proxy routes
+    RouteList,
+    /// Delete a configured HTTP egress proxy route
+    RouteDelete { name: String },
     /// Start the local secret-injecting HTTP proxy
     Proxy {
         #[arg(long, default_value = "127.0.0.1")]
@@ -54,6 +74,10 @@ enum Commands {
     Run {
         #[arg(long)]
         env: Vec<String>,
+        #[arg(long = "env-file")]
+        env_file: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        allow_secrets: Option<Vec<String>>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -67,13 +91,30 @@ enum Commands {
     },
 }
 
+fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
+    let mut raw = Zeroizing::new(String::new());
+    io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read secret from stdin: {}", e))?;
+    let trimmed = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw.as_str());
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
 fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
     match cli.command {
-        Commands::Set { name, value } => {
-            let val = match value {
-                Some(v) => v,
-                None => rpassword::prompt_password(format!("Value for {}: ", name))
-                    .map_err(|e| e.to_string())?,
+        Commands::Set { name, value, stdin } => {
+            let val = if let Some(v) = value {
+                Zeroizing::new(v)
+            } else if stdin {
+                read_secret_from_stdin()?
+            } else {
+                Zeroizing::new(
+                    rpassword::prompt_password(format!("Value for {}: ", name))
+                        .map_err(|e| e.to_string())?,
+                )
             };
             store.set_secret(&name, &val)?;
             println!("Secret '{}' stored in encrypted vault.", name);
@@ -81,9 +122,13 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
         }
         Commands::List => {
             let items = store.list_secrets()?;
+            let updated_at = store.vault_updated_at()?;
             if items.is_empty() {
                 println!("Vault is empty.");
             } else {
+                if let Some(ts) = updated_at {
+                    println!("Vault updated_at: {}", ts);
+                }
                 for (k, preview) in items {
                     println!("  {}: {}", k, preview);
                 }
@@ -98,6 +143,52 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
                 eprintln!("Secret '{}' not found.", name);
                 Ok(1)
             }
+        }
+        Commands::ImportEnv {
+            file,
+            prefix,
+            template,
+        } => {
+            let content = fs::read_to_string(&file)
+                .map_err(|e| format!("Failed to read '{}': {}", file.display(), e))?;
+            let pairs = parse_env_content(&content)?;
+            let mut entries = Vec::with_capacity(pairs.len());
+            let mut template_lines = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let sec_name = match &prefix {
+                    Some(p) => format!("{}{}", p, k),
+                    None => k.clone(),
+                };
+                template_lines.push(format!("{}=secret://{}", k, sec_name));
+                entries.push((sec_name, v));
+            }
+            let count = entries.len();
+            store.set_secrets(&entries)?;
+            println!("Imported {} secret(s) into encrypted vault.", count);
+            if let Some(out_path) = template {
+                if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to write template to symlink '{}'",
+                            out_path.display()
+                        ));
+                    }
+                }
+                let out_content = if template_lines.is_empty() {
+                    String::new()
+                } else {
+                    template_lines.join("\n") + "\n"
+                };
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out_path)
+                    .map_err(|e| format!("Failed to write '{}': {}", out_path.display(), e))?;
+                file.write_all(out_content.as_bytes())
+                    .map_err(|e| format!("Failed to write '{}': {}", out_path.display(), e))?;
+                println!("Template written to {}.", out_path.display());
+            }
+            Ok(0)
         }
         Commands::RouteAdd {
             name,
@@ -116,6 +207,31 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
             println!("Route '{}' -> {} saved.", name, target);
             Ok(0)
         }
+        Commands::RouteList => {
+            let routes: BTreeMap<_, _> = store.load_routes()?.into_iter().collect();
+            if routes.is_empty() {
+                println!("No routes configured.");
+            } else {
+                for (name, cfg) in routes {
+                    let hdrs: Vec<&str> = cfg.headers.keys().map(String::as_str).collect();
+                    if hdrs.is_empty() {
+                        println!("  {} -> {}", name, cfg.target);
+                    } else {
+                        println!("  {} -> {} (headers: {})", name, cfg.target, hdrs.join(", "));
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Commands::RouteDelete { name } => {
+            if store.delete_route(&name)? {
+                println!("Route '{}' deleted.", name);
+                Ok(0)
+            } else {
+                eprintln!("Route '{}' not found.", name);
+                Ok(1)
+            }
+        }
         Commands::Proxy { host, port } => {
             let server = start_proxy_server(store, &host, port)?;
             println!("agent-vault proxy listening on http://{}:{}", host, port);
@@ -128,7 +244,28 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
             serve_proxy(server, store.clone());
             Ok(0)
         }
-        Commands::Run { env, cmd } => run_redacted(&cmd, &env, store, io::stdout(), io::stderr()),
+        Commands::Run {
+            env,
+            env_file,
+            allow_secrets,
+            cmd,
+        } => {
+            let allowed: Option<HashSet<String>> = allow_secrets.map(|list| {
+                list.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            run_redacted_with_options(
+                &cmd,
+                &env,
+                &env_file,
+                allowed.as_ref(),
+                store,
+                io::stdout(),
+                io::stderr(),
+            )
+        }
         Commands::McpSnippet {
             server_name,
             env,
@@ -157,7 +294,7 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let store = SecretStore::new(None, None);
+    let store = SecretStore::new(cli.vault_dir.clone(), None);
     match run_cli(cli, &store) {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {

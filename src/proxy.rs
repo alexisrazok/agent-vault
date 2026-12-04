@@ -1,7 +1,10 @@
-use crate::store::SecretStore;
+use crate::store::{
+    push_percent_encoded, render_secret_template, render_secret_template_with, SecretStore,
+    StreamingRedactor,
+};
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::sync::Arc;
+use std::io::{self, Read};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tiny_http::{Header, Response, Server, StatusCode};
@@ -9,8 +12,7 @@ use zeroize::Zeroizing;
 
 const MAX_HTTP_BODY: u64 = 10 * 1024 * 1024; // 10 MiB cap
 const PROXY_WORKERS: usize = 32;
-
-type UpstreamResponse = (u16, Vec<(String, String)>, Vec<u8>);
+const SSE_CHUNK_SIZE: usize = 64 * 1024;
 
 pub fn resolve_headers(
     templates: &BTreeMap<String, String>,
@@ -18,34 +20,101 @@ pub fn resolve_headers(
 ) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
     let mut out = BTreeMap::new();
     for (hk, tpl) in templates {
-        let mut rendered = Zeroizing::new(tpl.clone());
-        let mut cursor = 0;
-        while let Some(rel_start) = rendered[cursor..].find("{{SECRET:") {
-            let start = cursor + rel_start;
-            let after = &rendered[start + 9..];
-            let Some(end) = after.find("}}") else {
-                return Err(format!(
-                    "Malformed secret placeholder in header '{}': missing closing '}}}}'",
-                    hk
-                ));
-            };
-            let sec_name = &after[..end];
-            let secret = store
-                .get_secret(sec_name)?
-                .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?;
-            let replacement = secret.as_str();
-            let next_cursor = start + replacement.len();
-            rendered = Zeroizing::new(format!(
-                "{}{}{}",
-                &rendered[..start],
-                replacement,
-                &after[end + 2..]
-            ));
-            cursor = next_cursor;
-        }
+        let rendered = render_secret_template(tpl, &format!("header '{}'", hk), store, None)?;
         out.insert(hk.clone(), rendered);
     }
     Ok(out)
+}
+
+fn resolve_query_secrets(url: &str, store: &SecretStore) -> Result<Zeroizing<String>, String> {
+    let Some(q_idx) = url.find('?') else {
+        return Ok(Zeroizing::new(url.to_string()));
+    };
+    let (base, query_and_frag) = url.split_at(q_idx);
+    let (query_part, frag_part) = match query_and_frag.find('#') {
+        Some(f_idx) => query_and_frag.split_at(f_idx),
+        None => (query_and_frag, ""),
+    };
+    let rendered_query =
+        render_secret_template_with(query_part, "query", store, None, |val, out| {
+            push_percent_encoded(val, true, out);
+        })?;
+    Ok(Zeroizing::new(format!(
+        "{}{}{}",
+        base,
+        rendered_query.as_str(),
+        frag_part
+    )))
+}
+
+fn parse_proxy_path(url_path: &str) -> Option<(&str, &str)> {
+    let trimmed = url_path.trim_start_matches('/');
+    let (prefix, after_prefix) = trimmed.split_once('/')?;
+    if prefix != "r" {
+        return None;
+    }
+    let (route_name, rest) = match after_prefix.find(['/', '?', '#']) {
+        Some(idx) => {
+            let name = &after_prefix[..idx];
+            let tail = &after_prefix[idx..];
+            (name, tail.strip_prefix('/').unwrap_or(tail))
+        }
+        None => (after_prefix, ""),
+    };
+    if route_name.is_empty() {
+        return None;
+    }
+    Some((route_name, rest))
+}
+
+fn split_url_parts(s: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (before_frag, frag) = match s.find('#') {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let (base, query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..])),
+        None => (before_frag, None),
+    };
+    (base, query, frag)
+}
+
+fn build_upstream_url(resolved_target: &str, rest: &str) -> Zeroizing<String> {
+    let (t_base, t_query, t_frag) = split_url_parts(resolved_target);
+    let (r_path, r_query, r_frag) = split_url_parts(rest);
+
+    let mut out = Zeroizing::new(String::with_capacity(resolved_target.len() + rest.len() + 2));
+    out.push_str(t_base.trim_end_matches('/'));
+    let clean_r_path = r_path.trim_start_matches('/');
+    if !clean_r_path.is_empty() {
+        out.push('/');
+        out.push_str(clean_r_path);
+    }
+    match (t_query, r_query) {
+        (Some(tq), Some(rq)) if !tq.is_empty() && !rq.is_empty() => {
+            out.push('?');
+            out.push_str(tq);
+            out.push('&');
+            out.push_str(rq);
+        }
+        (Some(tq), _) if !tq.is_empty() => {
+            out.push('?');
+            out.push_str(tq);
+        }
+        (_, Some(rq)) if !rq.is_empty() => {
+            out.push('?');
+            out.push_str(rq);
+        }
+        (Some(_), _) | (_, Some(_)) => {
+            out.push('?');
+        }
+        (None, None) => {}
+    }
+    if let Some(f) = r_frag.or(t_frag) {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 fn percent_decode_once(input: &str) -> String {
@@ -101,13 +170,32 @@ pub fn has_path_traversal(rest: &str) -> bool {
     has_traversal_segments(&current)
 }
 
-fn build_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30))
-        .build()
+struct ProxyAgents {
+    standard: ureq::Agent,
+    sse: ureq::Agent,
+}
+
+impl ProxyAgents {
+    fn new() -> Self {
+        let standard = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .build();
+        let sse = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_write(Duration::from_secs(30))
+            .build();
+        Self { standard, sse }
+    }
+
+    #[allow(dead_code)]
+    fn shared() -> &'static Self {
+        static AGENTS: OnceLock<ProxyAgents> = OnceLock::new();
+        AGENTS.get_or_init(ProxyAgents::new)
+    }
 }
 
 pub fn start_proxy_server(_store: &SecretStore, host: &str, port: u16) -> Result<Server, String> {
@@ -117,13 +205,15 @@ pub fn start_proxy_server(_store: &SecretStore, host: &str, port: u16) -> Result
 
 pub fn serve_proxy(server: Server, store: SecretStore) {
     let server = Arc::new(server);
+    let agents = Arc::new(ProxyAgents::new());
     let mut handles = Vec::with_capacity(PROXY_WORKERS);
     for _ in 0..PROXY_WORKERS {
         let srv = Arc::clone(&server);
         let st = store.clone();
+        let ag = Arc::clone(&agents);
         handles.push(thread::spawn(move || {
             while let Ok(req) = srv.recv() {
-                handle_single_request(req, &st);
+                handle_single_request_with_agents(req, &st, &ag);
             }
         }));
     }
@@ -132,20 +222,23 @@ pub fn serve_proxy(server: Server, store: SecretStore) {
     }
 }
 
-pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
-    let url_path = req.url().to_string();
-    let trimmed = url_path.trim_start_matches('/');
-    let mut parts = trimmed.splitn(3, '/');
-    let prefix = parts.next().unwrap_or("");
-    let route_name = parts.next().unwrap_or("");
-    let rest = parts.next().unwrap_or("");
+#[allow(dead_code)]
+pub fn handle_single_request(req: tiny_http::Request, store: &SecretStore) {
+    handle_single_request_with_agents(req, store, ProxyAgents::shared());
+}
 
-    if prefix != "r" || route_name.is_empty() {
+fn handle_single_request_with_agents(
+    mut req: tiny_http::Request,
+    store: &SecretStore,
+    agents: &ProxyAgents,
+) {
+    let url_path = req.url().to_string();
+    let Some((route_name, rest)) = parse_proxy_path(&url_path) else {
         let _ = req.respond(
             Response::from_string("Use /r/<route_name>/<path>").with_status_code(StatusCode(400)),
         );
         return;
-    }
+    };
 
     if has_path_traversal(rest) {
         let _ = req.respond(
@@ -154,26 +247,36 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         return;
     }
 
-    let routes = match store.load_routes() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = req.respond(Response::from_string(e).with_status_code(StatusCode(500)));
+    let route = match store.get_route(route_name) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let _ = req.respond(
+                Response::from_string(format!("Unknown route: {}", route_name))
+                    .with_status_code(StatusCode(404)),
+            );
+            return;
+        }
+        Err(_) => {
+            let _ = req.respond(
+                Response::from_string("Proxy configuration error")
+                    .with_status_code(StatusCode(500)),
+            );
             return;
         }
     };
-    let Some(route) = routes.get(route_name) else {
-        let _ = req.respond(
-            Response::from_string(format!("Unknown route: {}", route_name))
-                .with_status_code(StatusCode(404)),
-        );
-        return;
-    };
 
-    let upstream_url = if rest.is_empty() {
-        route.target.clone()
-    } else {
-        format!("{}/{}", route.target, rest)
+    let resolved_target = match resolve_query_secrets(&route.target, store) {
+        Ok(u) => u,
+        Err(_) => {
+            let _ = req.respond(
+                Response::from_string("Proxy configuration error")
+                    .with_status_code(StatusCode(500)),
+            );
+            return;
+        }
     };
+    let upstream_url = build_upstream_url(resolved_target.as_str(), rest);
+    drop(resolved_target);
 
     let mut body = Vec::new();
     if let Err(e) = req
@@ -191,9 +294,23 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         return;
     }
 
+    let wants_sse = req.headers().iter().any(|h| {
+        h.field
+            .as_str()
+            .as_str()
+            .eq_ignore_ascii_case("accept")
+            && h.value
+                .as_str()
+                .to_ascii_lowercase()
+                .contains("text/event-stream")
+    });
+    let agent = if wants_sse {
+        &agents.sse
+    } else {
+        &agents.standard
+    };
     let method = req.method().as_str().to_string();
-    let agent = build_http_agent();
-    let mut up_req = agent.request(&method, &upstream_url);
+    let mut up_req = agent.request(&method, upstream_url.as_str());
 
     // Copy safe headers; strip auth, cookies, host, accept-encoding, and hop-by-hop headers
     for h in req.headers() {
@@ -221,8 +338,11 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
                 up_req = up_req.set(&k, v.as_str());
             }
         }
-        Err(e) => {
-            let _ = req.respond(Response::from_string(e).with_status_code(StatusCode(500)));
+        Err(_) => {
+            let _ = req.respond(
+                Response::from_string("Proxy configuration error")
+                    .with_status_code(StatusCode(500)),
+            );
             return;
         }
     }
@@ -232,15 +352,53 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
     } else {
         up_req.send_bytes(&body)
     };
+    drop(upstream_url);
 
-    let extracted = match up_res {
-        Ok(r) => extract_ureq_response(r),
-        Err(ureq::Error::Status(_, r)) => extract_ureq_response(r),
-        Err(e) => Err(format!("Upstream error: {}", e)),
+    let up_resp = match up_res {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => {
+            let msg = format!("Upstream error: {}", e);
+            let clean = store
+                .redact_text(&msg)
+                .unwrap_or_else(|_| "Upstream error".to_string());
+            let _ = req.respond(Response::from_string(clean).with_status_code(StatusCode(502)));
+            return;
+        }
     };
 
-    let (status, resp_headers, raw_body) = match extracted {
-        Ok(res) => res,
+    let status = up_resp.status();
+    let resp_headers = collect_ureq_headers(&up_resp);
+    let clean_headers = match redact_response_headers(&resp_headers, store) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = req.respond(
+                Response::from_string(format!("Redaction error: {}", e))
+                    .with_status_code(StatusCode(500)),
+            );
+            return;
+        }
+    };
+
+    if is_sse_response(&resp_headers) {
+        let redactor = match store.streaming_redactor() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = req.respond(
+                    Response::from_string(format!("Redaction error: {}", e))
+                        .with_status_code(StatusCode(500)),
+                );
+                return;
+            }
+        };
+        let sse_reader = SseRedactingReader::new(up_resp.into_reader(), redactor);
+        let out_resp = Response::new(StatusCode(status), clean_headers, sse_reader, None, None);
+        let _ = req.respond(out_resp);
+        return;
+    }
+
+    let raw_body = match read_bounded_body(up_resp.into_reader()) {
+        Ok(b) => b,
         Err(e) => {
             let _ = req.respond(Response::from_string(e).with_status_code(StatusCode(502)));
             return;
@@ -258,6 +416,41 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         }
     };
 
+    let mut out_resp = Response::from_data(final_body).with_status_code(StatusCode(status));
+    for header in clean_headers {
+        out_resp.add_header(header);
+    }
+    let _ = req.respond(out_resp);
+}
+
+fn collect_ureq_headers(resp: &ureq::Response) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for name in resp.headers_names() {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        for val in resp.all(&name) {
+            out.push((name.clone(), val.to_string()));
+        }
+    }
+    out
+}
+
+fn is_sse_response(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.split(';')
+                .next()
+                .map(|ct| ct.trim().eq_ignore_ascii_case("text/event-stream"))
+                .unwrap_or(false)
+    })
+}
+
+fn redact_response_headers(
+    resp_headers: &[(String, String)],
+    store: &SecretStore,
+) -> Result<Vec<Header>, String> {
     let mut clean_headers = Vec::new();
     for (hk, hv) in resp_headers {
         let low = hk.to_ascii_lowercase();
@@ -267,37 +460,17 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         ) {
             continue;
         }
-        let clean_v = match store.redact_text(&hv) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = req.respond(
-                    Response::from_string(format!("Redaction error: {}", e))
-                        .with_status_code(StatusCode(500)),
-                );
-                return;
-            }
-        };
+        let clean_v = store.redact_text(hv)?;
         if let Ok(header) = Header::from_bytes(hk.as_bytes(), clean_v.as_bytes()) {
             clean_headers.push(header);
         }
     }
-
-    let mut out_resp = Response::from_data(final_body).with_status_code(StatusCode(status));
-    for header in clean_headers {
-        out_resp.add_header(header);
-    }
-    let _ = req.respond(out_resp);
+    Ok(clean_headers)
 }
 
-fn extract_ureq_response(resp: ureq::Response) -> Result<UpstreamResponse, String> {
-    let status = resp.status();
-    let headers: Vec<(String, String)> = resp
-        .headers_names()
-        .into_iter()
-        .filter_map(|name| resp.header(&name).map(|val| (name, val.to_string())))
-        .collect();
+fn read_bounded_body<R: Read>(reader: R) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    resp.into_reader()
+    reader
         .take(MAX_HTTP_BODY + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading upstream response: {}", e))?;
@@ -307,5 +480,53 @@ fn extract_ureq_response(resp: ureq::Response) -> Result<UpstreamResponse, Strin
             MAX_HTTP_BODY
         ));
     }
-    Ok((status, headers, buf))
+    Ok(buf)
+}
+
+struct SseRedactingReader<R: Read> {
+    reader: R,
+    redactor: StreamingRedactor,
+    chunk_buf: Vec<u8>,
+    pending: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl<R: Read> SseRedactingReader<R> {
+    fn new(reader: R, redactor: StreamingRedactor) -> Self {
+        Self {
+            reader,
+            redactor,
+            chunk_buf: vec![0u8; SSE_CHUNK_SIZE],
+            pending: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+}
+
+impl<R: Read> Read for SseRedactingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.pending.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            self.pending.clear();
+            self.pos = 0;
+            let n = self.reader.read(&mut self.chunk_buf)?;
+            if n == 0 {
+                self.eof = true;
+                self.redactor.finish(&mut self.pending);
+            } else {
+                self.redactor.feed(&self.chunk_buf[..n], &mut self.pending);
+            }
+        }
+        let n = (self.pending.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
 }
