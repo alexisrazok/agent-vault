@@ -314,17 +314,17 @@ fn handle_single_request_with_agents(
     // Copy safe headers; strip auth, cookies, host, accept-encoding, and hop-by-hop headers
     for h in req.headers() {
         let name_lower = h.field.as_str().as_str().to_ascii_lowercase();
-        if matches!(
-            name_lower.as_str(),
-            "host"
-                | "content-length"
-                | "connection"
-                | "authorization"
-                | "proxy-authorization"
-                | "cookie"
-                | "transfer-encoding"
-                | "accept-encoding"
-        ) {
+        if is_hop_by_hop_header(&name_lower)
+            || matches!(
+                name_lower.as_str(),
+                "host"
+                    | "content-length"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "accept-encoding"
+            )
+        {
             continue;
         }
         up_req = up_req.set(h.field.as_str().as_str(), h.value.as_str());
@@ -446,6 +446,19 @@ fn is_sse_response(headers: &[(String, String)]) -> bool {
     })
 }
 
+fn is_hop_by_hop_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
 fn redact_response_headers(
     resp_headers: &[(String, String)],
     store: &SecretStore,
@@ -453,10 +466,7 @@ fn redact_response_headers(
     let mut clean_headers = Vec::new();
     for (hk, hv) in resp_headers {
         let low = hk.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "transfer-encoding" | "content-length" | "connection"
-        ) {
+        if is_hop_by_hop_header(&low) || low == "content-length" {
             continue;
         }
         let clean_v = store.redact_text(hv)?;

@@ -43,10 +43,26 @@ struct VaultStamp {
     len: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ZeroizingBytes(Zeroizing<Vec<u8>>);
+
+impl std::hash::Hash for ZeroizingBytes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_slice().hash(state);
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for ZeroizingBytes {
+    fn borrow(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 struct CachedRedactor {
     matcher: AhoCorasick,
     replacements: Vec<Vec<u8>>,
     max_pattern_len: usize,
+    prefixes: HashSet<ZeroizingBytes>,
 }
 
 struct CachedVault {
@@ -69,6 +85,7 @@ pub struct SecretStore {
     routes_file: PathBuf,
     passphrase: Option<Zeroizing<String>>,
     cache: Arc<Mutex<Option<CachedVault>>>,
+    rebuild_lock: Arc<Mutex<()>>,
     routes_cache: Arc<Mutex<Option<CachedRoutes>>>,
 }
 
@@ -92,6 +109,7 @@ impl SecretStore {
             vault_dir: dir,
             passphrase: passphrase.map(Zeroizing::new),
             cache: Arc::new(Mutex::new(None)),
+            rebuild_lock: Arc::new(Mutex::new(())),
             routes_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -144,12 +162,9 @@ impl SecretStore {
             let encoded = Zeroizing::new(B64.encode(*raw));
             atomic_write_private(&self.key_file, encoded.as_bytes())?;
         }
-        let bytes = fs::read(&self.key_file).map_err(|e| e.to_string())?;
-        let trimmed = bytes
-            .into_iter()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        Ok(Zeroizing::new(trimmed))
+        let mut bytes = Zeroizing::new(fs::read(&self.key_file).map_err(|e| e.to_string())?);
+        bytes.retain(|b| !b.is_ascii_whitespace());
+        Ok(bytes)
     }
 
     fn derive_key(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -169,7 +184,7 @@ impl SecretStore {
         })
     }
 
-    fn ensure_cache<F, R>(&self, f: F) -> Result<R, String>
+    fn try_use_cache<F, R>(&self, f: F) -> Result<Result<R, F>, String>
     where
         F: FnOnce(Option<&CachedVault>) -> R,
     {
@@ -179,21 +194,42 @@ impl SecretStore {
                 .lock()
                 .map_err(|_| "Vault cache lock poisoned".to_string())?;
             *guard = None;
-            return Ok(f(None));
+            return Ok(Ok(f(None)));
         }
 
         let stamp = self.vault_stamp()?;
-        {
-            let guard = self
-                .cache
-                .lock()
-                .map_err(|_| "Vault cache lock poisoned".to_string())?;
-            if let Some(ref cached) = *guard {
-                if cached.stamp == stamp {
-                    return Ok(f(Some(cached)));
-                }
+        let guard = self
+            .cache
+            .lock()
+            .map_err(|_| "Vault cache lock poisoned".to_string())?;
+        if let Some(ref cached) = *guard {
+            if cached.stamp == stamp {
+                return Ok(Ok(f(Some(cached))));
             }
         }
+        Ok(Err(f))
+    }
+
+    fn ensure_cache<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(Option<&CachedVault>) -> R,
+    {
+        let f = match self.try_use_cache(f)? {
+            Ok(res) => return Ok(res),
+            Err(f) => f,
+        };
+
+        let _rebuild_guard = self
+            .rebuild_lock
+            .lock()
+            .map_err(|_| "Vault rebuild lock poisoned".to_string())?;
+
+        let f = match self.try_use_cache(f)? {
+            Ok(res) => return Ok(res),
+            Err(f) => f,
+        };
+
+        let stamp = self.vault_stamp()?;
 
         let raw = fs::read_to_string(&self.vault_file).map_err(|e| e.to_string())?;
         let blob: VaultBlob = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -418,8 +454,8 @@ impl SecretStore {
         Ok(())
     }
 
-    pub fn load_routes(&self) -> Result<HashMap<String, RouteConfig>, String> {
-        Ok((*self.ensure_routes_cache()?).clone())
+    pub fn load_routes(&self) -> Result<Arc<HashMap<String, RouteConfig>>, String> {
+        self.ensure_routes_cache()
     }
 
     pub fn get_route(&self, name: &str) -> Result<Option<RouteConfig>, String> {
@@ -437,7 +473,7 @@ impl SecretStore {
         validate_route_name(name)?;
         validate_upstream_url(target_base, allow_insecure_http)?;
         self.ensure_dir()?;
-        let mut routes = self.load_routes()?;
+        let mut routes = (*self.load_routes()?).clone();
         routes.insert(
             name.to_string(),
             RouteConfig {
@@ -449,7 +485,7 @@ impl SecretStore {
     }
 
     pub fn delete_route(&self, name: &str) -> Result<bool, String> {
-        let mut routes = self.load_routes()?;
+        let mut routes = (*self.load_routes()?).clone();
         let existed = routes.remove(name).is_some();
         if existed {
             self.write_routes(&routes)?;
@@ -463,14 +499,6 @@ fn build_redactor(
 ) -> Result<Option<Arc<CachedRedactor>>, String> {
     let mut pairs: Vec<(&String, &Zeroizing<String>)> = secrets.iter().collect();
     pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
-
-    #[derive(Clone, PartialEq, Eq)]
-    struct ZeroizingBytes(Zeroizing<Vec<u8>>);
-    impl std::hash::Hash for ZeroizingBytes {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            self.0.as_slice().hash(state);
-        }
-    }
 
     let mut seen: HashSet<ZeroizingBytes> = HashSet::new();
     let mut patterns: Vec<Zeroizing<Vec<u8>>> = Vec::new();
@@ -514,6 +542,15 @@ fn build_redactor(
     }
 
     let max_pattern_len = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+    let mut prefixes: HashSet<ZeroizingBytes> = HashSet::new();
+    for pat in &patterns {
+        for len in 1..pat.len() {
+            let slice = &pat[..len];
+            if !prefixes.contains(slice) {
+                prefixes.insert(ZeroizingBytes(Zeroizing::new(slice.to_vec())));
+            }
+        }
+    }
     let matcher = AhoCorasick::builder()
         .match_kind(MatchKind::LeftmostLongest)
         .build(patterns.iter().map(|p| p.as_slice()))
@@ -523,6 +560,7 @@ fn build_redactor(
         matcher,
         replacements,
         max_pattern_len,
+        prefixes,
     })))
 }
 
@@ -549,11 +587,19 @@ impl StreamingRedactor {
             return;
         };
         self.buf.extend_from_slice(chunk);
-        let overlap = r.max_pattern_len.saturating_sub(1);
-        if self.buf.len() <= overlap {
+        let max_check = self.buf.len().min(r.max_pattern_len.saturating_sub(1));
+        let mut tail_retain = 0;
+        for len in (1..=max_check).rev() {
+            let start = self.buf.len() - len;
+            if r.prefixes.contains(&self.buf[start..]) {
+                tail_retain = len;
+                break;
+            }
+        }
+        let safe_end = self.buf.len() - tail_retain;
+        if safe_end == 0 {
             return;
         }
-        let safe_end = self.buf.len() - overlap;
         let mut last = 0;
         for m in r.matcher.find_iter(&self.buf[..]) {
             if m.start() >= safe_end {
@@ -650,6 +696,7 @@ where
 
 /// Parse KEY=VALUE pairs from `.env` / `.env.vault` content.
 pub fn parse_env_content(content: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut out = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
@@ -714,11 +761,11 @@ fn parse_env_value(raw: &str) -> Zeroizing<String> {
             }
         }
     }
-    let without_comment = raw
-        .find(" #")
-        .or_else(|| raw.find("\t#"))
-        .map(|pos| &raw[..pos])
-        .unwrap_or(raw);
+    let comment_pos = [raw.find(" #"), raw.find("\t#")]
+        .into_iter()
+        .flatten()
+        .min();
+    let without_comment = comment_pos.map(|pos| &raw[..pos]).unwrap_or(raw);
     Zeroizing::new(without_comment.trim_end().to_string())
 }
 
@@ -789,14 +836,22 @@ pub fn validate_route_name(name: &str) -> Result<(), String> {
 
 pub fn validate_upstream_url(url: &str, allow_insecure_http: bool) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid upstream URL: {}", e))?;
+    let missing_host = parsed.host_str().is_none()
+        || url
+            .trim_start()
+            .split_once("://")
+            .is_some_and(|(_, after)| after.starts_with('/'));
     match parsed.scheme() {
         "https" => {
-            if parsed.host_str().is_none() {
+            if missing_host {
                 return Err("Upstream URL must have a host".into());
             }
             Ok(())
         }
         "http" => {
+            if missing_host {
+                return Err("Upstream URL must have a host".into());
+            }
             if allow_insecure_http {
                 return Ok(());
             }

@@ -14,7 +14,7 @@ fn apply_env_binding(
     store: &SecretStore,
     allowed_secrets: Option<&HashSet<String>>,
 ) -> Result<(), String> {
-    if let Some(sec_name) = val.strip_prefix("secret://") {
+    let val = if let Some(sec_name) = val.strip_prefix("secret://") {
         if let Some(allowed) = allowed_secrets {
             if !allowed.contains(sec_name) {
                 return Err(format!(
@@ -23,15 +23,15 @@ fn apply_env_binding(
                 ));
             }
         }
-        let resolved = store
+        store
             .get_secret(sec_name)?
-            .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?;
-        env.insert(key.to_string(), resolved);
+            .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?
     } else {
-        let rendered =
-            render_secret_template(val, &format!("env '{}'", key), store, allowed_secrets)?;
-        env.insert(key.to_string(), rendered);
-    }
+        render_secret_template(val, &format!("env '{}'", key), store, allowed_secrets)?
+    };
+    #[cfg(windows)]
+    env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    env.insert(key.to_string(), val);
     Ok(())
 }
 

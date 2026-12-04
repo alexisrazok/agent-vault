@@ -1163,3 +1163,71 @@ fn rejects_symlinks_for_vault_dir_and_import_env_template() {
     assert!(!out.status.success());
     assert!(!target_file.exists());
 }
+
+#[test]
+fn streaming_redactor_emits_short_sse_without_prefix_and_retains_split_secret() {
+    let dir = TempDir::new().unwrap();
+    let store = SecretStore::new(Some(dir.path().to_path_buf()), Some("sse-fast".into()));
+    let secret = "sk_live_very_long_secret_token_abcdefghijklmnopqrstuvwxyz_123456";
+    store.set_secret("LONG_SEC", secret).unwrap();
+
+    let mut red = store.streaming_redactor().unwrap();
+    let mut out = Vec::new();
+
+    red.feed(b"data: hello\n\n", &mut out);
+    assert_eq!(out, b"data: hello\n\n");
+
+    red.feed(b"data: sk_live_", &mut out);
+    assert_eq!(out, b"data: ");
+
+    red.feed(
+        b"very_long_secret_token_abcdefghijklmnopqrstuvwxyz_123456\n\n",
+        &mut out,
+    );
+    assert_eq!(out, b"[REDACTED:LONG_SEC]\n\n");
+
+    red.finish(&mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn validate_upstream_url_rejects_empty_host_even_with_allow_insecure_http() {
+    assert!(validate_upstream_url("http:///ruta", true).is_err());
+    assert!(validate_upstream_url("http:///ruta", false).is_err());
+    assert!(validate_upstream_url("https:///ruta", true).is_err());
+}
+
+#[test]
+fn parse_env_content_strips_utf8_bom_and_picks_earliest_inline_comment() {
+    let parsed = store::parse_env_content("\u{feff}FIRST=one\nVAL=a\t#c1 #c2\n").unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, "FIRST");
+    assert_eq!(parsed[0].1.as_str(), "one");
+    assert_eq!(parsed[1].0, "VAL");
+    assert_eq!(parsed[1].1.as_str(), "a");
+}
+
+#[test]
+fn ensure_cache_concurrent_cold_reads_share_cached_vault() {
+    let dir = TempDir::new().unwrap();
+    let writer = SecretStore::new(Some(dir.path().to_path_buf()), Some("conc-pass".into()));
+    writer.set_secret("CONC", "val_conc_1234").unwrap();
+
+    let cold = SecretStore::new(Some(dir.path().to_path_buf()), Some("conc-pass".into()));
+    let n = 8;
+    let barrier = Arc::new(std::sync::Barrier::new(n));
+    let mut handles = Vec::with_capacity(n);
+    for _ in 0..n {
+        let s = cold.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            s.get_secret("CONC")
+                .unwrap()
+                .map(|z| z.as_str().to_string())
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.join().unwrap().as_deref(), Some("val_conc_1234"));
+    }
+}

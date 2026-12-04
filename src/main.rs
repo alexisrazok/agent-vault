@@ -208,7 +208,8 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
             Ok(0)
         }
         Commands::RouteList => {
-            let routes: BTreeMap<_, _> = store.load_routes()?.into_iter().collect();
+            let routes_arc = store.load_routes()?;
+            let routes: BTreeMap<_, _> = routes_arc.iter().collect();
             if routes.is_empty() {
                 println!("No routes configured.");
             } else {
@@ -240,7 +241,7 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
         Commands::Proxy { host, port } => {
             let server = start_proxy_server(store, &host, port)?;
             println!("agent-vault proxy listening on http://{}:{}", host, port);
-            for (rname, rdata) in store.load_routes()? {
+            for (rname, rdata) in store.load_routes()?.iter() {
                 println!(
                     "  http://{}:{}/r/{}/... -> {}",
                     host, port, rname, rdata.target
@@ -301,7 +302,14 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let store = SecretStore::new(cli.vault_dir.clone(), None);
     match run_cli(cli, &store) {
-        Ok(code) => ExitCode::from(code as u8),
+        Ok(code) => {
+            let exit_u8 = if code == 0 {
+                0
+            } else {
+                u8::try_from(code).unwrap_or(1).max(1)
+            };
+            ExitCode::from(exit_u8)
+        }
         Err(err) => {
             eprintln!("Error: {}", err);
             ExitCode::from(1)
