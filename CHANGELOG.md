@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+### Added
+- Single-pass `aho-corasick` output redaction cached alongside decrypted vault entries (`XChaCha20-Poly1305` + `Argon2id` with stamp-based invalidation and concurrent cold-start locking).
+- Native `.env` workflows: `import-env <FILE>` (with `--prefix` and `--template`) and `run --env-file <FILE>`.
+- Substring `{{SECRET:NAME}}` expansion in `run --env` and route query parameters, plus `set --stdin`, `route-list`, `route-delete`, `--vault-dir` / `AGENT_VAULT_DIR`, `--allow-secrets`, and `updated_at` vault metadata.
+- Concurrent HTTP proxy worker pool, shared `ureq` agents, route caching, and bounded-memory SSE (`text/event-stream`) streaming redaction.
+
+### Security & Fixed
+- Fail-closed redaction across proxy and runner preserving non-UTF-8 bytes, covering Base64 URL-safe/no-pad and lowercase `%xx` variants.
+- Strict `url::Url` host validation, `redirects(0)`, `Accept-Encoding: identity`, iterative path-traversal checks, symlink rejection on vault dirs/templates, atomic `0o600` writes, `AGENT_VAULT_KEY` scrubbing, and `Zeroizing` buffers throughout.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added
