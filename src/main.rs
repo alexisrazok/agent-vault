@@ -3,7 +3,7 @@ mod runner;
 mod store;
 
 use clap::{Parser, Subcommand};
-use proxy::{handle_single_request, start_proxy_server};
+use proxy::{serve_proxy, start_proxy_server};
 use runner::run_redacted;
 use std::collections::BTreeMap;
 use std::io;
@@ -125,9 +125,7 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
                     host, port, rname, rdata.target
                 );
             }
-            for req in server.incoming_requests() {
-                handle_single_request(req, store);
-            }
+            serve_proxy(server, store.clone());
             Ok(0)
         }
         Commands::Run { env, cmd } => run_redacted(&cmd, &env, store, io::stdout(), io::stderr()),

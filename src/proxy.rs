@@ -1,48 +1,135 @@
 use crate::store::SecretStore;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tiny_http::{Header, Response, Server, StatusCode};
+use zeroize::Zeroizing;
 
 const MAX_HTTP_BODY: u64 = 10 * 1024 * 1024; // 10 MiB cap
+const PROXY_WORKERS: usize = 32;
+
+type UpstreamResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
 pub fn resolve_headers(
     templates: &BTreeMap<String, String>,
     store: &SecretStore,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
     let mut out = BTreeMap::new();
     for (hk, tpl) in templates {
-        let mut rendered = tpl.clone();
-        while let Some(start) = rendered.find("{{SECRET:") {
+        let mut rendered = Zeroizing::new(tpl.clone());
+        let mut cursor = 0;
+        while let Some(rel_start) = rendered[cursor..].find("{{SECRET:") {
+            let start = cursor + rel_start;
             let after = &rendered[start + 9..];
             let Some(end) = after.find("}}") else {
-                break;
+                return Err(format!(
+                    "Malformed secret placeholder in header '{}': missing closing '}}}}'",
+                    hk
+                ));
             };
             let sec_name = &after[..end];
             let secret = store
                 .get_secret(sec_name)?
                 .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?;
-            rendered = format!(
+            let replacement = secret.as_str();
+            let next_cursor = start + replacement.len();
+            rendered = Zeroizing::new(format!(
                 "{}{}{}",
                 &rendered[..start],
-                secret.as_str(),
+                replacement,
                 &after[end + 2..]
-            );
+            ));
+            cursor = next_cursor;
         }
         out.insert(hk.clone(), rendered);
     }
     Ok(out)
 }
 
-fn has_path_traversal(rest: &str) -> bool {
-    let path_only = rest.split('?').next().unwrap_or(rest);
-    path_only
-        .split('/')
-        .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_traversal_segments(path: &str) -> bool {
+    if path.contains('\\') {
+        return true;
+    }
+    path.split('/').any(|seg| {
+        let clean_seg = seg.split(';').next().unwrap_or(seg);
+        seg == ".." || clean_seg == ".."
+    })
+}
+
+pub fn has_path_traversal(rest: &str) -> bool {
+    let path_only = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut current = path_only.to_string();
+    for _ in 0..8 {
+        if has_traversal_segments(&current) {
+            return true;
+        }
+        let next = percent_decode_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    has_traversal_segments(&current)
+}
+
+fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30))
+        .build()
 }
 
 pub fn start_proxy_server(_store: &SecretStore, host: &str, port: u16) -> Result<Server, String> {
     let addr = format!("{}:{}", host, port);
     Server::http(&addr).map_err(|e| format!("Failed to bind {}: {}", addr, e))
+}
+
+pub fn serve_proxy(server: Server, store: SecretStore) {
+    let server = Arc::new(server);
+    let mut handles = Vec::with_capacity(PROXY_WORKERS);
+    for _ in 0..PROXY_WORKERS {
+        let srv = Arc::clone(&server);
+        let st = store.clone();
+        handles.push(thread::spawn(move || {
+            while let Ok(req) = srv.recv() {
+                handle_single_request(req, &st);
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
 }
 
 pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
@@ -105,9 +192,10 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
     }
 
     let method = req.method().as_str().to_string();
-    let mut up_req = ureq::request(&method, &upstream_url);
+    let agent = build_http_agent();
+    let mut up_req = agent.request(&method, &upstream_url);
 
-    // Copy safe headers; strip auth, cookies, host, and hop-by-hop headers
+    // Copy safe headers; strip auth, cookies, host, accept-encoding, and hop-by-hop headers
     for h in req.headers() {
         let name_lower = h.field.as_str().as_str().to_ascii_lowercase();
         if matches!(
@@ -119,16 +207,18 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
                 | "proxy-authorization"
                 | "cookie"
                 | "transfer-encoding"
+                | "accept-encoding"
         ) {
             continue;
         }
         up_req = up_req.set(h.field.as_str().as_str(), h.value.as_str());
     }
+    up_req = up_req.set("Accept-Encoding", "identity");
 
     match resolve_headers(&route.headers, store) {
         Ok(injected) => {
             for (k, v) in injected {
-                up_req = up_req.set(&k, &v);
+                up_req = up_req.set(&k, v.as_str());
             }
         }
         Err(e) => {
@@ -143,24 +233,32 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         up_req.send_bytes(&body)
     };
 
-    let (status, resp_headers, raw_body) = match up_res {
+    let extracted = match up_res {
         Ok(r) => extract_ureq_response(r),
         Err(ureq::Error::Status(_, r)) => extract_ureq_response(r),
+        Err(e) => Err(format!("Upstream error: {}", e)),
+    };
+
+    let (status, resp_headers, raw_body) = match extracted {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = req.respond(Response::from_string(e).with_status_code(StatusCode(502)));
+            return;
+        }
+    };
+
+    let final_body = match store.redact_bytes(&raw_body) {
+        Ok(b) => b,
         Err(e) => {
             let _ = req.respond(
-                Response::from_string(format!("Upstream error: {}", e))
-                    .with_status_code(StatusCode(502)),
+                Response::from_string(format!("Redaction error: {}", e))
+                    .with_status_code(StatusCode(500)),
             );
             return;
         }
     };
 
-    let final_body = match String::from_utf8(raw_body) {
-        Ok(txt) => store.redact_text(&txt).unwrap_or(txt).into_bytes(),
-        Err(e) => e.into_bytes(),
-    };
-
-    let mut out_resp = Response::from_data(final_body).with_status_code(StatusCode(status));
+    let mut clean_headers = Vec::new();
     for (hk, hv) in resp_headers {
         let low = hk.to_ascii_lowercase();
         if matches!(
@@ -169,15 +267,29 @@ pub fn handle_single_request(mut req: tiny_http::Request, store: &SecretStore) {
         ) {
             continue;
         }
-        let clean_v = store.redact_text(&hv).unwrap_or(hv);
+        let clean_v = match store.redact_text(&hv) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = req.respond(
+                    Response::from_string(format!("Redaction error: {}", e))
+                        .with_status_code(StatusCode(500)),
+                );
+                return;
+            }
+        };
         if let Ok(header) = Header::from_bytes(hk.as_bytes(), clean_v.as_bytes()) {
-            out_resp.add_header(header);
+            clean_headers.push(header);
         }
+    }
+
+    let mut out_resp = Response::from_data(final_body).with_status_code(StatusCode(status));
+    for header in clean_headers {
+        out_resp.add_header(header);
     }
     let _ = req.respond(out_resp);
 }
 
-fn extract_ureq_response(resp: ureq::Response) -> (u16, Vec<(String, String)>, Vec<u8>) {
+fn extract_ureq_response(resp: ureq::Response) -> Result<UpstreamResponse, String> {
     let status = resp.status();
     let headers: Vec<(String, String)> = resp
         .headers_names()
@@ -185,6 +297,15 @@ fn extract_ureq_response(resp: ureq::Response) -> (u16, Vec<(String, String)>, V
         .filter_map(|name| resp.header(&name).map(|val| (name, val.to_string())))
         .collect();
     let mut buf = Vec::new();
-    let _ = resp.into_reader().take(MAX_HTTP_BODY).read_to_end(&mut buf);
-    (status, headers, buf)
+    resp.into_reader()
+        .take(MAX_HTTP_BODY + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading upstream response: {}", e))?;
+    if buf.len() as u64 > MAX_HTTP_BODY {
+        return Err(format!(
+            "Upstream response exceeded {} bytes limit",
+            MAX_HTTP_BODY
+        ));
+    }
+    Ok((status, headers, buf))
 }
