@@ -449,7 +449,11 @@ fn runner_strips_agent_vault_key_from_subprocess_env() {
         "printf '%s|%s' \"$MY_SEC\" \"$AGENT_VAULT_KEY\"",
     ];
     #[cfg(windows)]
-    let sub_cmd = vec!["cmd", "/c", "echo %MY_SEC%|%AGENT_VAULT_KEY%"];
+    let sub_cmd = vec![
+        "cmd",
+        "/c",
+        "if defined AGENT_VAULT_KEY (echo %MY_SEC%^|LEAK) else (echo %MY_SEC%^|)",
+    ];
 
     let mut args = vec!["run", "--env", "MY_SEC=secret://MY_SEC", "--"];
     args.extend(sub_cmd);
@@ -566,7 +570,7 @@ fn import_env_and_run_env_file_with_vault_dir_and_override() {
         "printf '%s|%s|%s|%s' \"$API_KEY\" \"$DSN\" \"$OVERRIDE\" \"$PLAIN\"",
     ];
     #[cfg(windows)]
-    let sub_cmd = vec!["cmd", "/c", "echo %API_KEY%|%DSN%|%OVERRIDE%|%PLAIN%"];
+    let sub_cmd = vec!["cmd", "/c", "echo %API_KEY%^|%DSN%^|%OVERRIDE%^|%PLAIN%"];
 
     let mut args = vec![
         "--vault-dir",
@@ -786,7 +790,7 @@ fn run_allow_secrets_restricts_resolution_but_still_redacts_all() {
     #[cfg(unix)]
     let sub_cmd = vec!["sh", "-c", "printf '%s|forbidden_val_5678' \"$OK\""];
     #[cfg(windows)]
-    let sub_cmd = vec!["cmd", "/c", "echo %OK%|forbidden_val_5678"];
+    let sub_cmd = vec!["cmd", "/c", "echo %OK%^|forbidden_val_5678"];
 
     let mut args = vec![
         "--vault-dir",
