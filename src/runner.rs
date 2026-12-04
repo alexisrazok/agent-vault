@@ -82,7 +82,7 @@ fn stream_redacted<R: Read, W: Write>(
     store: &SecretStore,
 ) -> Result<(), String> {
     let mut redactor = store.streaming_redactor()?;
-    let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut chunk = Zeroizing::new(vec![0u8; STREAM_CHUNK_SIZE]);
     let mut out = Vec::new();
     loop {
         let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;

@@ -1231,3 +1231,13 @@ fn ensure_cache_concurrent_cold_reads_share_cached_vault() {
         assert_eq!(h.join().unwrap().as_deref(), Some("val_conc_1234"));
     }
 }
+
+#[test]
+fn parse_env_content_empty_value_before_comment() {
+    let parsed = store::parse_env_content("FOO= # comentario\nBAR=#comentario\n").unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, "FOO");
+    assert_eq!(parsed[0].1.as_str(), "");
+    assert_eq!(parsed[1].0, "BAR");
+    assert_eq!(parsed[1].1.as_str(), "");
+}

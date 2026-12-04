@@ -495,7 +495,7 @@ fn read_bounded_body<R: Read>(reader: R) -> Result<Vec<u8>, String> {
 struct SseRedactingReader<R: Read> {
     reader: R,
     redactor: StreamingRedactor,
-    chunk_buf: Vec<u8>,
+    chunk_buf: Zeroizing<Vec<u8>>,
     pending: Vec<u8>,
     pos: usize,
     eof: bool,
@@ -506,7 +506,7 @@ impl<R: Read> SseRedactingReader<R> {
         Self {
             reader,
             redactor,
-            chunk_buf: vec![0u8; SSE_CHUNK_SIZE],
+            chunk_buf: Zeroizing::new(vec![0u8; SSE_CHUNK_SIZE]),
             pending: Vec::new(),
             pos: 0,
             eof: false,

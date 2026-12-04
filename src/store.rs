@@ -714,7 +714,11 @@ pub fn parse_env_content(content: &str) -> Result<Vec<(String, Zeroizing<String>
         if key.is_empty() {
             return Err(format!("Invalid .env line {}: empty key", idx + 1));
         }
-        let val = parse_env_value(raw_v.trim());
+        let val = if raw_v.trim_start().starts_with('#') {
+            Zeroizing::new(String::new())
+        } else {
+            parse_env_value(raw_v.trim())
+        };
         out.push((key.to_string(), val));
     }
     Ok(out)
