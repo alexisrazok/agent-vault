@@ -217,7 +217,12 @@ fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
                     if hdrs.is_empty() {
                         println!("  {} -> {}", name, cfg.target);
                     } else {
-                        println!("  {} -> {} (headers: {})", name, cfg.target, hdrs.join(", "));
+                        println!(
+                            "  {} -> {} (headers: {})",
+                            name,
+                            cfg.target,
+                            hdrs.join(", ")
+                        );
                     }
                 }
             }

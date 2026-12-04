@@ -167,7 +167,9 @@ fn resolve_headers_rejects_unclosed_placeholder() {
 fn resolve_headers_does_not_recursively_expand_secret_values() {
     let dir = TempDir::new().unwrap();
     let store = SecretStore::new(Some(dir.path().to_path_buf()), Some("hdr-rec-pass".into()));
-    store.set_secret("SELF", "prefix-{{SECRET:SELF}}-suffix").unwrap();
+    store
+        .set_secret("SELF", "prefix-{{SECRET:SELF}}-suffix")
+        .unwrap();
     store.set_secret("OTHER", "ok_val").unwrap();
 
     let mut headers = BTreeMap::new();
@@ -441,7 +443,11 @@ fn runner_strips_agent_vault_key_from_subprocess_env() {
     assert!(set_status.success());
 
     #[cfg(unix)]
-    let sub_cmd = vec!["sh", "-c", "printf '%s|%s' \"$MY_SEC\" \"$AGENT_VAULT_KEY\""];
+    let sub_cmd = vec![
+        "sh",
+        "-c",
+        "printf '%s|%s' \"$MY_SEC\" \"$AGENT_VAULT_KEY\"",
+    ];
     #[cfg(windows)]
     let sub_cmd = vec!["cmd", "/c", "echo %MY_SEC%|%AGENT_VAULT_KEY%"];
 
@@ -469,7 +475,14 @@ fn runner_returns_128_plus_signal_when_killed() {
         "-c".to_string(),
         "kill -TERM $$".to_string(),
     ];
-    let rc = run_redacted(&cmd, &[], &store, SharedBuf::default(), SharedBuf::default()).unwrap();
+    let rc = run_redacted(
+        &cmd,
+        &[],
+        &store,
+        SharedBuf::default(),
+        SharedBuf::default(),
+    )
+    .unwrap();
     assert_eq!(rc, 128 + 15);
 }
 
@@ -553,11 +566,7 @@ fn import_env_and_run_env_file_with_vault_dir_and_override() {
         "printf '%s|%s|%s|%s' \"$API_KEY\" \"$DSN\" \"$OVERRIDE\" \"$PLAIN\"",
     ];
     #[cfg(windows)]
-    let sub_cmd = vec![
-        "cmd",
-        "/c",
-        "echo %API_KEY%|%DSN%|%OVERRIDE%|%PLAIN%",
-    ];
+    let sub_cmd = vec!["cmd", "/c", "echo %API_KEY%|%DSN%|%OVERRIDE%|%PLAIN%"];
 
     let mut args = vec![
         "--vault-dir",
@@ -775,11 +784,7 @@ fn run_allow_secrets_restricts_resolution_but_still_redacts_all() {
 
     // 2. Allowed secret resolves, and output containing FORBIDDEN_SEC is still redacted
     #[cfg(unix)]
-    let sub_cmd = vec![
-        "sh",
-        "-c",
-        "printf '%s|forbidden_val_5678' \"$OK\"",
-    ];
+    let sub_cmd = vec!["sh", "-c", "printf '%s|forbidden_val_5678' \"$OK\""];
     #[cfg(windows)]
     let sub_cmd = vec!["cmd", "/c", "echo %OK%|forbidden_val_5678"];
 
@@ -1059,10 +1064,7 @@ fn streaming_redacts_bounded_chunks_without_newlines_in_runner_and_sse() {
     fs::write(&big_file, &payload).unwrap();
     let out_buf = SharedBuf::default();
     #[cfg(unix)]
-    let cmd = vec![
-        "cat".to_string(),
-        big_file.to_string_lossy().into_owned(),
-    ];
+    let cmd = vec!["cat".to_string(), big_file.to_string_lossy().into_owned()];
     #[cfg(windows)]
     let cmd = vec![
         "cmd".to_string(),
@@ -1087,7 +1089,8 @@ fn streaming_redacts_bounded_chunks_without_newlines_in_runner_and_sse() {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut req_buf = [0u8; 2048];
             let _ = stream.read(&mut req_buf);
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(headers.as_bytes());
             let _ = stream.write_all(&sse_payload);
             let _ = stream.flush();
@@ -1116,10 +1119,7 @@ fn streaming_redacts_bounded_chunks_without_newlines_in_runner_and_sse() {
         .unwrap();
     assert!(!sse_body.contains(secret));
     assert!(sse_body.contains("[REDACTED:CHUNK_SEC]"));
-    assert_eq!(
-        sse_body.len(),
-        65525 + "[REDACTED:CHUNK_SEC]".len() + 65525
-    );
+    assert_eq!(sse_body.len(), 65525 + "[REDACTED:CHUNK_SEC]".len() + 65525);
 }
 
 #[cfg(unix)]

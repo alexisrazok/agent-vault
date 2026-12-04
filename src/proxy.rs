@@ -83,7 +83,9 @@ fn build_upstream_url(resolved_target: &str, rest: &str) -> Zeroizing<String> {
     let (t_base, t_query, t_frag) = split_url_parts(resolved_target);
     let (r_path, r_query, r_frag) = split_url_parts(rest);
 
-    let mut out = Zeroizing::new(String::with_capacity(resolved_target.len() + rest.len() + 2));
+    let mut out = Zeroizing::new(String::with_capacity(
+        resolved_target.len() + rest.len() + 2,
+    ));
     out.push_str(t_base.trim_end_matches('/'));
     let clean_r_path = r_path.trim_start_matches('/');
     if !clean_r_path.is_empty() {
@@ -295,10 +297,7 @@ fn handle_single_request_with_agents(
     }
 
     let wants_sse = req.headers().iter().any(|h| {
-        h.field
-            .as_str()
-            .as_str()
-            .eq_ignore_ascii_case("accept")
+        h.field.as_str().as_str().eq_ignore_ascii_case("accept")
             && h.value
                 .as_str()
                 .to_ascii_lowercase()

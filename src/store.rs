@@ -237,11 +237,7 @@ impl SecretStore {
     }
 
     fn load_all(&self) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
-        self.ensure_cache(|cached| {
-            cached
-                .map(|c| c.secrets.clone())
-                .unwrap_or_default()
-        })
+        self.ensure_cache(|cached| cached.map(|c| c.secrets.clone()).unwrap_or_default())
     }
 
     pub fn vault_updated_at(&self) -> Result<Option<u64>, String> {
@@ -665,10 +661,7 @@ pub fn parse_env_content(content: &str) -> Result<Vec<(String, Zeroizing<String>
             .map(str::trim_start)
             .unwrap_or(trimmed);
         let Some((raw_k, raw_v)) = body.split_once('=') else {
-            return Err(format!(
-                "Invalid .env line {}: expected KEY=VALUE",
-                idx + 1
-            ));
+            return Err(format!("Invalid .env line {}: expected KEY=VALUE", idx + 1));
         };
         let key = raw_k.trim();
         if key.is_empty() {
