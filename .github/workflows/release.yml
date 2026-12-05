@@ -48,7 +48,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $bin = (Select-String -Path Cargo.toml -Pattern '^name = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $bin = (Select-String -Path Cargo.toml -Pattern '^name = "(.+)"' | Select-Object -Last 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\${bin}.exe" "dist\${bin}.exe"
           Compress-Archive -Path "dist\${bin}.exe" -DestinationPath "${bin}-${{ github.ref_name }}-${{ matrix.target }}.zip"
