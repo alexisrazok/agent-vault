@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1] - 2026-12-09
+
+### Changed
+- Added `authors`, `homepage`, and `publisher` metadata across `Cargo.toml` and `SKILL.md` manifests.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
