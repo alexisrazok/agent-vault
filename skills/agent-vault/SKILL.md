@@ -1,6 +1,10 @@
 ---
 name: agent-vault
 description: Zero-knowledge secret manager, HTTP egress proxy, and output redactor for AI agents and MCP servers. Trigger whenever a command, script, or MCP server requires an API key, token, or password so secrets are never written in plaintext to .env or mcp_config.json or leaked into agent context.
+author: alexisrazok
+publisher: alexisrazok
+repository: https://github.com/alexisrazok/agent-vault
+license: Apache-2.0
 ---
 
 # agent-vault
