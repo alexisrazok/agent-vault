@@ -1,3 +1,4 @@
+use crate::providers::{is_external_ref, resolve_external_ref};
 use crate::store::{parse_env_content, render_secret_template, SecretStore};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,6 +27,10 @@ fn apply_env_binding(
         store
             .get_secret(sec_name)?
             .ok_or_else(|| format!("Secret '{}' not found in vault", sec_name))?
+    } else if is_external_ref(val) {
+        let resolved = resolve_external_ref(val)?;
+        store.register_ephemeral_secret(key, resolved.clone());
+        resolved
     } else {
         render_secret_template(val, &format!("env '{}'", key), store, allowed_secrets)?
     };

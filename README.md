@@ -49,6 +49,21 @@ agent-vault run --env GITHUB_TOKEN=secret://GITHUB_TOKEN -- npx -y @modelcontext
 agent-vault mcp-snippet github --env GITHUB_TOKEN=secret://GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
 ```
 
+### Integración con gestores de contraseñas (1Password, Proton Pass, Bitwarden)
+
+En desarrollo local puedes enlazar referencias externas sin duplicar claves en disco:
+
+```bash
+# Enlazar una clave a 1Password, Proton Pass o Bitwarden (solo se guarda la referencia)
+agent-vault set GITHUB_TOKEN --ref op://Dev/GitHub/token
+agent-vault set STRIPE_KEY --ref pass://Work/Stripe/secret
+
+# O pasar la referencia directa en `run` (resuelve en memoria y censura la salida)
+agent-vault run --env GITHUB_TOKEN=op://Dev/GitHub/token -- npx -y @modelcontextprotocol/server-github
+```
+
+Esquemas soportados: `op://` (`op`), `pass://` (`pass-cli`), `bw://` (`bw`) y `bws://` (`bws`).
+
 ## FAQ
 
 **¿Por qué el paquete en crates.io se llama `agent-vault-cli`?**

@@ -1,3 +1,4 @@
+mod providers;
 mod proxy;
 mod runner;
 mod store;
@@ -29,13 +30,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Store a secret in the encrypted XChaCha20-Poly1305 vault
+    /// Store a secret or external manager reference (op://, pass://, bw://, bws://) in the encrypted vault
     Set {
         name: String,
-        #[arg(long, conflicts_with = "stdin")]
+        #[arg(long, conflicts_with_all = ["stdin", "ref_uri"])]
         value: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["value", "ref_uri"])]
         stdin: bool,
+        /// Link to an external password manager URI (e.g. op://Vault/Item/field, pass://...)
+        #[arg(long = "ref", value_name = "URI")]
+        ref_uri: Option<String>,
     },
     /// List stored secret names (masked)
     List,
@@ -105,19 +109,29 @@ fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
 
 fn run_cli(cli: Cli, store: &SecretStore) -> Result<i32, String> {
     match cli.command {
-        Commands::Set { name, value, stdin } => {
-            let val = if let Some(v) = value {
-                Zeroizing::new(v)
-            } else if stdin {
-                read_secret_from_stdin()?
+        Commands::Set {
+            name,
+            value,
+            stdin,
+            ref_uri,
+        } => {
+            if let Some(uri) = ref_uri {
+                store.set_ref(&name, &uri)?;
+                println!("Secret '{}' linked to external reference '{}'.", name, uri);
             } else {
-                Zeroizing::new(
-                    rpassword::prompt_password(format!("Value for {}: ", name))
-                        .map_err(|e| e.to_string())?,
-                )
-            };
-            store.set_secret(&name, &val)?;
-            println!("Secret '{}' stored in encrypted vault.", name);
+                let val = if let Some(v) = value {
+                    Zeroizing::new(v)
+                } else if stdin {
+                    read_secret_from_stdin()?
+                } else {
+                    Zeroizing::new(
+                        rpassword::prompt_password(format!("Value for {}: ", name))
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                store.set_secret(&name, &val)?;
+                println!("Secret '{}' stored in encrypted vault.", name);
+            }
             Ok(0)
         }
         Commands::List => {

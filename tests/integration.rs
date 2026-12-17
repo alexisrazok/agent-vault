@@ -1,3 +1,5 @@
+#[path = "../src/providers.rs"]
+mod providers;
 #[path = "../src/proxy.rs"]
 mod proxy;
 #[path = "../src/runner.rs"]
@@ -1240,4 +1242,99 @@ fn parse_env_content_empty_value_before_comment() {
     assert_eq!(parsed[0].1.as_str(), "");
     assert_eq!(parsed[1].0, "BAR");
     assert_eq!(parsed[1].1.as_str(), "");
+}
+
+#[test]
+fn validates_and_stores_external_references() {
+    use providers::{validate_external_ref, ExternalProvider};
+
+    assert_eq!(
+        validate_external_ref("op://Dev/GitHub/token").unwrap(),
+        ExternalProvider::OnePassword
+    );
+    assert_eq!(
+        validate_external_ref("pass://Personal/Stripe/secret").unwrap(),
+        ExternalProvider::ProtonPass
+    );
+    assert_eq!(
+        validate_external_ref("bw://github-token").unwrap(),
+        ExternalProvider::Bitwarden
+    );
+    assert_eq!(
+        validate_external_ref("bws://12345678-1234-1234-1234-123456789012").unwrap(),
+        ExternalProvider::BitwardenSecrets
+    );
+
+    assert!(validate_external_ref("http://example.com").is_err());
+    assert!(validate_external_ref("op://").is_err());
+    assert!(validate_external_ref("op://--flag").is_err());
+    assert!(validate_external_ref("op://Vault/../Secret").is_err());
+
+    let dir = TempDir::new().unwrap();
+    let store = SecretStore::new(Some(dir.path().to_path_buf()), Some("ref-pass".into()));
+    store.set_ref("GH_TOKEN", "op://Dev/GitHub/token").unwrap();
+
+    let listed = store.list_secrets().unwrap();
+    assert_eq!(
+        listed,
+        vec![(
+            "GH_TOKEN".to_string(),
+            "ref -> op://Dev/GitHub/token".to_string()
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolves_and_redacts_external_provider_refs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = TempDir::new().unwrap();
+    let mock_op = bin_dir.path().join("mock-op");
+    fs::write(&mock_op, "#!/bin/sh\nprintf 'op_live_secret_value_123'\n").unwrap();
+    fs::set_permissions(&mock_op, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_pass = bin_dir.path().join("mock-pass");
+    fs::write(
+        &mock_pass,
+        "#!/bin/sh\nprintf 'proton_live_secret_value_456\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_pass, fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::env::set_var("AGENT_VAULT_OP_BIN", &mock_op);
+    std::env::set_var("AGENT_VAULT_PASS_BIN", &mock_pass);
+
+    let dir = TempDir::new().unwrap();
+    let store = SecretStore::new(Some(dir.path().to_path_buf()), Some("ext-pass".into()));
+    store.set_ref("OP_LINKED", "op://Dev/App/key").unwrap();
+
+    // 1. Stored ref resolves via get_secret
+    let resolved = store.get_secret("OP_LINKED").unwrap().unwrap();
+    assert_eq!(resolved.as_str(), "op_live_secret_value_123");
+
+    // 2. Direct pass:// ref in run_redacted resolves AND redacts stdout
+    let out_buf = SharedBuf::default();
+    let err_buf = SharedBuf::default();
+    let cmd = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'tok=%s\\n' \"$PROTON_KEY\"".to_string(),
+    ];
+    let rc = run_redacted(
+        &cmd,
+        &["PROTON_KEY=pass://Work/API/token".to_string()],
+        &store,
+        out_buf.clone(),
+        err_buf.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(rc, 0);
+    let out_s = String::from_utf8_lossy(&out_buf.0.lock().unwrap()).to_string();
+    assert_eq!(out_s.trim(), "tok=[REDACTED:PROTON_KEY]");
+    assert!(!out_s.contains("proton_live_secret_value_456"));
+
+    std::env::remove_var("AGENT_VAULT_OP_BIN");
+    std::env::remove_var("AGENT_VAULT_PASS_BIN");
 }

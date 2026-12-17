@@ -1,3 +1,4 @@
+use crate::providers::{resolve_external_ref, validate_external_ref, REF_PREFIX};
 use aho_corasick::{AhoCorasick, MatchKind};
 use argon2::Argon2;
 use base64::{
@@ -85,6 +86,7 @@ pub struct SecretStore {
     routes_file: PathBuf,
     passphrase: Option<Zeroizing<String>>,
     cache: Arc<Mutex<Option<CachedVault>>>,
+    external_cache: Arc<Mutex<BTreeMap<String, Zeroizing<String>>>>,
     rebuild_lock: Arc<Mutex<()>>,
     routes_cache: Arc<Mutex<Option<CachedRoutes>>>,
 }
@@ -109,6 +111,7 @@ impl SecretStore {
             vault_dir: dir,
             passphrase: passphrase.map(Zeroizing::new),
             cache: Arc::new(Mutex::new(None)),
+            external_cache: Arc::new(Mutex::new(BTreeMap::new())),
             rebuild_lock: Arc::new(Mutex::new(())),
             routes_cache: Arc::new(Mutex::new(None)),
         }
@@ -325,9 +328,32 @@ impl SecretStore {
 
     pub fn set_secret(&self, name: &str, value: &str) -> Result<(), String> {
         validate_secret_name(name)?;
+        if let Ok(mut guard) = self.external_cache.lock() {
+            guard.remove(name);
+        }
         let mut data = self.load_all()?;
         data.insert(name.to_string(), Zeroizing::new(value.to_string()));
         self.save_all(&data)
+    }
+
+    pub fn set_ref(&self, name: &str, uri: &str) -> Result<(), String> {
+        validate_secret_name(name)?;
+        validate_external_ref(uri)?;
+        if let Ok(mut guard) = self.external_cache.lock() {
+            guard.remove(name);
+        }
+        let mut data = self.load_all()?;
+        data.insert(
+            name.to_string(),
+            Zeroizing::new(format!("{}{}", REF_PREFIX, uri)),
+        );
+        self.save_all(&data)
+    }
+
+    pub fn register_ephemeral_secret(&self, name: &str, value: Zeroizing<String>) {
+        if let Ok(mut guard) = self.external_cache.lock() {
+            guard.insert(name.to_string(), value);
+        }
     }
 
     pub fn set_secrets<S: AsRef<str>>(&self, entries: &[(String, S)]) -> Result<(), String> {
@@ -342,10 +368,29 @@ impl SecretStore {
     }
 
     pub fn get_secret(&self, name: &str) -> Result<Option<Zeroizing<String>>, String> {
-        self.ensure_cache(|cached| cached.and_then(|c| c.secrets.get(name).cloned()))
+        let raw = self.ensure_cache(|cached| cached.and_then(|c| c.secrets.get(name).cloned()))?;
+        let Some(val) = raw else {
+            return Ok(None);
+        };
+        let Some(uri) = val.strip_prefix(REF_PREFIX) else {
+            return Ok(Some(val));
+        };
+        if let Ok(guard) = self.external_cache.lock() {
+            if let Some(cached_val) = guard.get(name) {
+                return Ok(Some(cached_val.clone()));
+            }
+        }
+        let resolved = resolve_external_ref(uri)?;
+        if let Ok(mut guard) = self.external_cache.lock() {
+            guard.insert(name.to_string(), resolved.clone());
+        }
+        Ok(Some(resolved))
     }
 
     pub fn delete_secret(&self, name: &str) -> Result<bool, String> {
+        if let Ok(mut guard) = self.external_cache.lock() {
+            guard.remove(name);
+        }
         let mut data = self.load_all()?;
         let existed = data.remove(name).is_some();
         if existed {
@@ -361,7 +406,9 @@ impl SecretStore {
             };
             let mut out = Vec::with_capacity(c.secrets.len());
             for (k, v) in &c.secrets {
-                let preview = if v.chars().count() > 6 {
+                let preview = if let Some(uri) = v.strip_prefix(REF_PREFIX) {
+                    format!("ref -> {}", uri)
+                } else if v.chars().count() > 6 {
                     format!("{}****", v.chars().take(4).collect::<String>())
                 } else {
                     "****".to_string()
@@ -372,12 +419,32 @@ impl SecretStore {
         })
     }
 
+    fn effective_redactor(&self) -> Result<Option<Arc<CachedRedactor>>, String> {
+        let ext = self
+            .external_cache
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if ext.is_empty() {
+            return self.ensure_cache(|cached| cached.and_then(|c| c.redactor.clone()));
+        }
+        let mut merged: BTreeMap<String, Zeroizing<String>> = self
+            .load_all()?
+            .into_iter()
+            .filter(|(_, v)| !v.starts_with(REF_PREFIX))
+            .collect();
+        for (k, v) in ext {
+            merged.insert(k, v);
+        }
+        build_redactor(&merged)
+    }
+
     /// Redact raw, Base64-encoded (standard, no-pad, URL-safe), and URL-encoded forms of every stored secret in a single O(N) pass.
     pub fn redact_bytes(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let redactor = self.ensure_cache(|cached| cached.and_then(|c| c.redactor.clone()))?;
+        let redactor = self.effective_redactor()?;
         Ok(match redactor {
             Some(r) => r.matcher.replace_all_bytes(data, &r.replacements),
             None => data.to_vec(),
@@ -386,7 +453,7 @@ impl SecretStore {
 
     /// Create a bounded-memory streaming redactor that handles secrets spanning chunk boundaries.
     pub fn streaming_redactor(&self) -> Result<StreamingRedactor, String> {
-        let redactor = self.ensure_cache(|cached| cached.and_then(|c| c.redactor.clone()))?;
+        let redactor = self.effective_redactor()?;
         Ok(StreamingRedactor::new(redactor))
     }
 
@@ -497,7 +564,10 @@ impl SecretStore {
 fn build_redactor(
     secrets: &BTreeMap<String, Zeroizing<String>>,
 ) -> Result<Option<Arc<CachedRedactor>>, String> {
-    let mut pairs: Vec<(&String, &Zeroizing<String>)> = secrets.iter().collect();
+    let mut pairs: Vec<(&String, &Zeroizing<String>)> = secrets
+        .iter()
+        .filter(|(_, v)| !v.starts_with(REF_PREFIX))
+        .collect();
     pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
     let mut seen: HashSet<ZeroizingBytes> = HashSet::new();
