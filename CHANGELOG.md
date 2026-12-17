@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- External password manager provider support (`op://` for 1Password CLI, `pass://` for Proton Pass CLI, `bw://` for Bitwarden CLI, and `bws://` for Bitwarden Secrets Manager).
+- `agent-vault set <NAME> --ref <URI>` to link vault entries to external password manager references without storing secret values on disk.
+- Direct external reference resolution and automatic output redaction in `agent-vault run` (`--env`, `--env-file`) and `agent-vault proxy` (with in-memory `Zeroizing` cache).
+
 ## [0.2.1] - 2026-12-09
 
 ### Changed
